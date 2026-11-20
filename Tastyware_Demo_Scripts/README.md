@@ -353,7 +353,7 @@ The storage threshold checks **database + WAL bytes before/after each bounded
 transaction and checkpoint**. It is a stop trigger, not a hard filesystem
 quota: one batch/checkpoint and the final run-status write can overshoot it.
 No data is deleted to make room. Offline exports require additional space and
-are not included in this capture threshold. DuckDB's memory budget is 512 MB;
+are not included in this capture threshold. DuckDB's memory budget is 4 GB;
 pending event buffers are bounded and overflow is an explicit failure.
 The default all-update buffer is 50,000 events; nothing is silently evicted.
 
