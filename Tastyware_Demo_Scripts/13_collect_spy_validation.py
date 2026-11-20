@@ -23,6 +23,8 @@ selections can be restored from that database when the script is restarted.
 
 To Run:
 
+cd C:\Chris\Tasty_Dearcyfi_Tests
+
 Specify the virtual environment to use for the collector, then run the script with the desired flags.
 .\.venv-collector\Scripts\python.exe .\Tastyware_Demo_Scripts\13_collect_spy_validation.py --verbose    
 
