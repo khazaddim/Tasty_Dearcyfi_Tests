@@ -18,14 +18,21 @@ The demo currently depends on three coordinated branches/builds:
 - [DearCyFi `DCG-Mod`](https://github.com/khazaddim/DearCyFi/tree/DCG-Mod) provides the API expected by this demo, including the `gap_types` argument to `generate_fake_candlestick_data`.
 - [DearCyFi_Demo `Test-DCG-Mod`](https://github.com/khazaddim/DearCyFi_Demo/tree/Test-DCG-Mod) calls that API. The demo is a submodule at `examples/DearCyFi_Demo`, configured to follow this branch.
 
-For the tested Windows setup, use a CPython 3.14 free-threaded (`cp314t`) environment and the matching custom DearCyGui wheel. From the repository root in PowerShell:
+For the tested Windows setup, use a CPython 3.14 free-threaded (`cp314t`) environment and the matching custom DearCyGui wheel. Place the November 27, 2026 build in `DCG_Custom_whl`; this folder is ignored by Git. Its `cp314t` Windows wheel has SHA-256 `C682F83FC2012394BC27DD18D053FCFDCB0297ADDC31254C8B80965A6D032FBF`. Earlier wheels can have the same filename and version but different contents.
+
+From the repository root in PowerShell, create `.venv` only if it does not already exist:
 
 ```powershell
 uv python install 3.14t
-uv venv --python 3.14t --clear .venv
-uv pip install --python .venv\Scripts\python.exe .\DCG_Custom_whl\dearcygui-0.1.8+multicontroller.1-cp314-cp314t-win_amd64.whl
+uv venv --python 3.14t .venv
+```
+
+Then install the custom build and DearCyFi branch:
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe --reinstall-package dearcygui .\DCG_Custom_whl\dearcygui-0.1.8+multicontroller.1-cp314-cp314t-win_amd64.whl
 uv pip install --python .venv\Scripts\python.exe "git+https://github.com/khazaddim/DearCyFi.git@DCG-Mod"
-uv run --python .venv\Scripts\python.exe python .\examples\DearCyFi_Demo\DearCyFi_Demo.py
+.\.venv\Scripts\python.exe .\examples\DearCyFi_Demo\DearCyFi_Demo.py
 ```
 
 The custom wheel must be built for the interpreter and platform in use; the example wheel name above is specific to Windows x64 and CPython 3.14 free-threaded. Do not install the demo's `requirements.txt` as-is: it pins `dearcygui==0.1.7` and references DearCyFi without selecting `DCG-Mod`, so it can replace or conflict with the working custom setup.
