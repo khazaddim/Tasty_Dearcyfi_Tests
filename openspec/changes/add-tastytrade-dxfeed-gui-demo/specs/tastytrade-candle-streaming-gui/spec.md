@@ -17,6 +17,14 @@ The system SHALL provide a standalone GUI that allows the user to select one sym
 - **WHEN** the user requests start while a stream is active or stopping
 - **THEN** the GUI prevents a second concurrent subscription and reports the state
 
+#### Scenario: Weekend crypto selection
+- **WHEN** the user selects BTC/USD, ETH/USD, or SOL/USD and starts or reloads
+- **THEN** the app resolves the active instrument's streaming symbol and requests all-hours candles for that one instrument without changing equity regular-hours behavior
+
+#### Scenario: Crypto instrument unavailable
+- **WHEN** the requested crypto instrument is missing, inactive, or lacks a streaming symbol
+- **THEN** the app reports the unavailable instrument and does not subscribe using a guessed symbol
+
 ### Requirement: Safe credential and configuration handling
 The GUI SHALL obtain Tastytrade credentials from the environment, honor the repository's production-only configuration, and avoid exposing secrets or account identifiers in UI, logs, or committed files.
 
@@ -71,6 +79,10 @@ The GUI SHALL not apply an event for an older candle as if it were the latest ca
 #### Scenario: Older event after bootstrap
 - **WHEN** an event arrives for a candle older than the displayed latest candle
 - **THEN** the chart remains unchanged, the stream stops, and the GUI explains that late history or a correction requires a reload
+
+#### Scenario: Visible reload warning
+- **WHEN** an older event forces the stream to stop
+- **THEN** a warning popup shows the incoming and latest candle timestamps, explains the stale chart risk, and offers explicit reload or dismissal while remaining stopped
 
 ### Requirement: Explicit stream lifecycle
 The GUI SHALL maintain a single active stream and release its subscription and resources when stopped, replaced, closed, or failed, preventing old events from modifying a replacement chart.

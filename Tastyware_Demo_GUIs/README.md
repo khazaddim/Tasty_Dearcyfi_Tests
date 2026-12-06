@@ -1,0 +1,139 @@
+# Tastytrade DXFeed candle GUI
+
+A read-only equity/ETF and spot-crypto test app. It exercises the installed DearCyFi streaming
+API without changing the general demo submodule. There are no account queries,
+orders, automatic connections at startup, or automatic reconnects.
+
+## Run from repository root (PowerShell)
+
+```powershell
+.\.venv\Scripts\python.exe -m Tastyware_Demo_GUIs.tastytrade_demo
+```
+
+Use `.venv`, not `.venv-1` or `.venv-collector`. See the root
+[setup guide](../README.md#dearcyfi-demo-setup) for the custom wheel and DearCyFi
+branch. The SDK dependencies are in
+[requirements-3.14t.lock](../Tastyware_Demo_Scripts/requirements-3.14t.lock).
+Do not install the general demo's requirements as-is.
+
+Offline initialization and tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m Tastyware_Demo_GUIs.tastytrade_demo --smoke
+.\.venv\Scripts\python.exe -m unittest -v Tastyware_Demo_GUIs.test_candle_stream Tastyware_Demo_Scripts.test_compatibility_imports
+```
+
+## Controls and safety
+
+- Symbol: one uppercase equity/ETF symbol, default `SPY`; supported intervals
+  are `1m` and `5m`. The BTC, ETH, and SOL buttons select `BTC/USD`, `ETH/USD`,
+  and `SOL/USD` respectively; click Start or Reload after selecting.
+- Lookback: 1-30 calendar days, default 7. Equities use regular trading hours;
+  crypto uses all-hours subscriptions for weekend experiments.
+- Start: connect and collect bounded history, then consume the same subscription.
+- Stop: cancel/await the consumer and release resources; retained data is not live.
+- Selection changes stop the old subscription; choose Reload to load new data.
+- Reload / restart: stop first, then rebuild sorted history and start again.
+- Failures show status plus a modal warning. In particular, an older candle is
+  **not** passed into gap collapsing: the stream stops and the chart remains
+  unchanged for that event. The warning includes incoming/latest UTC times and
+  an explicit reload button. Dismissing it does not restart streaming.
+
+The chart uses DearCyFi's native context menu for collapse/restore controls.
+Streaming does not automatically fit or scroll the chart.
+
+## Adapter boundaries
+
+The GUI host owns controls, chart mutation, and lifecycle on its asyncio loop.
+The adapter owns Tastytrade configuration, session, and subscription; validated
+records cross into the chart consumer. No cross-repository imports or `sys.path`
+patches are used.
+
+Defaults: 15-second bootstrap deadline, 2-second quiet period, 10,000 received
+bootstrap events (configurable in `StreamRequest`, maximum 50,000), and a
+120-second live no-data timeout. Connection and teardown use the existing
+`TASTYTRADE_TIMEOUT_SECONDS` (default 30 seconds).
+Timeouts must be finite and positive and quiet period cannot exceed bootstrap.
+
+History is always **PARTIAL**. A quiet period or event limit is not proof of
+snapshot completion or complete market coverage. Initial history is sorted;
+duplicate timestamp keys use the latest accepted arrival. At least two candles
+and an inferred median cadence equal to the requested interval are required.
+Sparse history can be rejected rather than corrupting the chart cadence.
+
+For crypto, the adapter looks up the active `Cryptocurrency` instrument and uses
+its returned streaming symbol for subscription, validation, and unsubscription.
+It does not assume the display symbol is the feed symbol. Missing/inactive
+instruments or missing streaming symbols produce an explicit error. All-hours
+subscription removes the equity regular-hours restriction; it is not proof
+that Tastytrade provides continuous candle history for every crypto asset.
+
+Source `time` is Unix milliseconds; plotting uses UTC Unix seconds.
+The adapter validates requested symbol/interval/session identity, aligned timestamps,
+finite positive OHLC prices with consistent bounds, and finite,
+nonnegative volume. Missing volume is rejected, not fabricated.
+No missing bars are filled. Current candles replace values (volume is not added);
+newer candles append, including whole-interval gaps.
+
+Bootstrap tracks snapshot begin/end and pending transaction flags. If they are
+still incomplete at a limit, loading stops. Removal events and nonzero live
+snapshot/transaction flags stop with reload guidance; this is intentionally not
+a complete DXFeed indexed-event model. Unexpected older live events can be late
+backfill or corrections; this app does not claim which.
+
+SDK `Candle` validates decoded data, converts some invalid OHLC to zero, and
+`Event.from_stream` can skip validation failures. This adapter rejects zero
+equity prices, but cannot recover raw events skipped by the SDK. The test app
+does not claim every exchange event was observed. SDK receive queues are
+unbounded; use this for controlled experiments, not unattended capture.
+
+## Authentication
+
+Set `TASTYTRADE_ENV=production` and the existing `Tasty_SECRET` and
+`Tasty_Refresh` environment variables (uppercase variants are accepted).
+Use the [SDK guide](../Tastyware_Demo_Scripts/README.md#required-safety-setup).
+Never paste credentials into the GUI, logs, or version-controlled files.
+Provider failures display only safe classifications, not raw SDK exception text.
+Missing credentials leave the GUI available for inspection.
+
+## Verified dependency combination
+
+Offline validation on December 6, 2026:
+
+- The documented combined test command passed all 16 tests; `--smoke` initialized
+  and rendered the GUI, then exited without authenticating.
+- CPython 3.14 free-threaded in `.venv`.
+- `dearcygui==0.1.8+multicontroller.1`, Windows `cp314t` wheel SHA-256
+  `C682F83FC2012394BC27DD18D053FCFDCB0297ADDC31254C8B80965A6D032FBF`.
+- DearCyFi `DCG-Mod` revision `64be7ae6b6ec05d11f2d615935ce4b975fdb2815`
+  (package version `0.1.0`).
+- `tastytrade==13.2.3`, `numpy==2.5.3`.
+
+Installed SDK inspection confirms async candle subscribe/unsubscribe,
+regular-hours symbol `SPY{=1m,tho=true}`, millisecond candle time, indexed flags,
+and a listener that waits until error/closure. It does not promise ordered
+delivery or a history-completion callback. DearCyFi exposes last-candle update
+and newer append, not arbitrary historical insertion/correction.
+
+## Opt-in live walkthrough
+
+Live verification is **BLOCKED / NOT RUN**: no authorized live session was run
+during implementation. Offline tests are not evidence of live delivery order,
+entitlements, snapshot completeness, or candle finality.
+
+With explicit authorization and access, during an active market:
+
+1. Start SPY / 1m during equity market hours, or BTC/USD, ETH/USD, or SOL/USD
+   on weekends; confirm bounded, partial history and UTC timestamps.
+2. Observe current-candle OHLCV changes without duplicate candles.
+3. Wait for a new minute; verify append and original timestamps while collapsed.
+4. Stop/restart and change selection; confirm old events do not change new data.
+5. If an older event appears, record the warning timestamps and status (no secrets),
+   confirm streaming stops, and use the popup's explicit reload action.
+6. Test disconnection and window close; confirm stale/error state and cleanup.
+
+Record versions, market conditions, bootstrap boundary and observed results.
+Record unavailable access/data as blocked, never as a successful live test.
+Crypto tests use fake instrument lookups and feed events; live crypto candle
+availability, symbol spelling returned by the feed, and weekend updates remain
+unverified. An active quote instrument alone does not prove candle availability.

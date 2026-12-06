@@ -12,6 +12,10 @@ into the free-threaded DearCyGui environment described below.
 
 ## DearCyFi demo setup
 
+The standalone [Tastytrade DXFeed candle GUI](./Tastyware_Demo_GUIs/README.md)
+uses the same `.venv` and custom plotting dependencies. It provides bounded
+history and live candle tests with explicit stop/reload warnings.
+
 The demo currently depends on three coordinated branches/builds:
 
 - [DearCyGui `Game_Controller_Build`](https://github.com/khazaddim/DearCyGui/tree/Game_Controller_Build) provides `dcg.PlotColorBars`, which the demo uses for colored volume bars. The DearCyFi dependency metadata does not currently declare this custom build.

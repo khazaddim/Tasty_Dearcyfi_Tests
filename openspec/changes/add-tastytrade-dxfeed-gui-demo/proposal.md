@@ -8,6 +8,7 @@ The existing DearCyFi demo exercises streaming with synthetic candles, while thi
 
 - Add a read-only Tastytrade-focused DearCyFi GUI under `Tastyware_Demo_GUIs`, independent of the existing demo submodule.
 - Provide one-symbol candle history and live updates through a Tastytrade source adapter, with explicit controls, connection status, and safe cleanup.
+- Support BTC/USD, ETH/USD, and SOL/USD spot-crypto selections with resolved streaming symbols and all-hours subscriptions for weekend testing.
 - Normalize and validate DXFeed events before using DearCyFi's existing candle mutation API; surface incomplete history, unsupported revisions, and feed failures rather than silently misrepresenting the chart.
 - Add credential-free automated tests, a documented opt-in live validation procedure, and setup instructions for the tested dependency combination.
 - Keep synthetic demo behavior, trading operations, multi-symbol/option-chain tools, and changes to DearCyFi or the demo submodule outside this change.

@@ -33,11 +33,17 @@ Serialize processing of bootstrap and live events on one ordered consumer. An ev
 
 The host owns the DearCyGui context, widget controls, chart, stream task, and status; a Tastytrade adapter owns session, subscription, decoding, and teardown. Keep adapter and normalization logic independently testable with fake events and a fake stream. Reuse this repo's shared configuration and resource helpers where appropriate rather than importing another repository or duplicating the full demo. Use the GUI's established async queue/event-loop boundary and wake the viewport after updates; no network work in render callbacks.
 
-Start with one symbol (default SPY), one documented supported interval (default 1m), explicit start/stop/reload, and a visible status. Run in the documented free-threaded `.venv` only after verifying the compatible SDK, DearCyFi commit, custom wheel hash, and dependencies together. Do not install the general demo's stale requirements as-is. The source adapter is specific to Tastytrade; a reusable general feed interface can be extracted later if warranted.
+Start with one symbol (default SPY), one documented supported interval (default 1m), explicit start/stop/reload, and a visible status. Include BTC/USD, ETH/USD, and SOL/USD selectors for weekend testing: resolve each active cryptocurrency's streaming symbol through the existing SDK lookup pattern, then use that identity consistently with all-hours candle subscription/unsubscription. Keep equity regular-hours behavior unchanged. Reject unavailable instruments and report missing candle data rather than synthesizing it from quotes. Run in the documented free-threaded `.venv` only after verifying the compatible SDK, DearCyFi commit, custom wheel hash, and dependencies together. Do not install the general demo's stale requirements as-is. The source adapter is specific to Tastytrade; a reusable general feed interface can be extracted later if warranted.
 
 ### Failure and lifecycle
 
 Use existing production-only configuration and environment-sourced credentials; never expose tokens or account identifiers. The app remains usable for setup/error inspection without credentials. Bound connection, bootstrap, and teardown operations; disclose no-data and disconnects without implying live updates continue. Start is single-flight. Stop, reload, symbol change, window close, and errors cancel and await the active consumer and close the subscription/session; invalidate old callbacks before allowing replacement. On disconnect or unsupported older data, retain the last chart as stale and require an explicit reload rather than guessing how to resume.
+
+Older-candle stops show a modal warning with incoming/latest UTC timestamps and
+explicit reload/dismiss actions. Dismissal keeps the feed stopped. The first
+adapter also refuses removals and live snapshot/transaction flags rather than
+claiming to implement a full indexed-event model. SDK inspection shows flags
+are exposed, but decoded malformed events may already have been skipped.
 
 ## Risks / Trade-offs
 
