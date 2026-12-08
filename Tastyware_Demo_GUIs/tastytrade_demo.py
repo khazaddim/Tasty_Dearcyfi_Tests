@@ -78,8 +78,8 @@ class TastytradeDemo:
         await self.stop()
         self.set_status("Selection changed. Chart is not live; reload to apply new selection.")
 
-    async def select_crypto(self, sender, app_data, symbol):
-        self.symbol.value = symbol
+    async def select_crypto(self, sender):
+        self.symbol.value = sender.user_data
         await self.selection_changed()
 
     async def reload(self, *args):

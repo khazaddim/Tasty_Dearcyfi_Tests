@@ -29,6 +29,14 @@ class ReloadRequired(StreamError):
 CRYPTO_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
 
 
+def trace(message: str) -> None:
+    print(f"[DXFeed {datetime.now(UTC).isoformat(timespec='seconds')}] {message}", flush=True)
+
+
+def safe_symbol(symbol: str) -> str:
+    return re.sub(r"[^A-Za-z0-9./:_{}=,+-]", "?", symbol[:120])
+
+
 @dataclass(frozen=True)
 class StreamRequest:
     symbol: str = "SPY"
@@ -95,7 +103,9 @@ class Candle:
 
 
 def normalize(event: CandleEvent, request: StreamRequest) -> Candle:
-    if event.event_symbol != request.event_symbol:
+    expected = request.event_symbol
+    canonical = expected.replace("{=1m", "{=m", 1) if request.interval == "1m" else expected
+    if event.event_symbol not in (expected, canonical):
         raise StreamError("Candle identity differs from the requested symbol/interval/session.")
     try:
         timestamp = float(event.time) / 1000
@@ -199,6 +209,12 @@ async def consume(
     transaction = False
     live = False
     count = 0
+    unique_times: set[float] = set()
+    trace(
+        f"Bootstrap started: deadline={request.bootstrap_seconds:g}s "
+        f"quiet={request.quiet_seconds:g}s limit={request.event_limit}; "
+        f"expected_event_symbol={safe_symbol(request.event_symbol)}."
+    )
     pending = asyncio.create_task(anext(events))
     try:
         while True:
@@ -208,7 +224,13 @@ async def consume(
             done, _ = await asyncio.wait({pending}, timeout=timeout)
             if not done:
                 if live:
+                    trace(f"Live idle timeout after {request.idle_seconds:g}s; received_events={count}.")
                     raise StreamError("No candle received within idle timeout. Chart stale; reload to retry.")
+                trace(
+                    f"Bootstrap wait: elapsed={request.bootstrap_seconds - max(0, deadline - loop.time()):.1f}s "
+                    f"received_events={count} retained_events={len(rows)} "
+                    f"unique_candles={len(unique_times)} snapshot_open={snapshot} transaction_pending={transaction}."
+                )
                 if snapshot or transaction:
                     if loop.time() >= deadline:
                         raise StreamError("Incomplete snapshot/transaction at bootstrap timeout.")
@@ -216,6 +238,7 @@ async def consume(
                 if len({row.timestamp for row in rows}) < 2 and loop.time() < deadline:
                     continue
                 history = ordered_history(rows, request)
+                trace(f"Bootstrap complete on quiet/deadline boundary: unique_candles={len(history)}; history is partial.")
                 on_history(history)
                 on_status("Streaming; history PARTIAL (quiet/timeout boundary, not provider finality).")
                 live = True
@@ -226,6 +249,11 @@ async def consume(
                 raise StreamError("Candle channel closed. Chart stale; reload to retry.") from exc
             count += 1
             flags = event.event_flags
+            if count <= 5 or count % 100 == 0:
+                trace(
+                    f"{'Live' if live else 'Bootstrap'} event #{count}: "
+                    f"symbol={safe_symbol(event.event_symbol)} time_ms={event.time} flags=0x{flags:x}."
+                )
             if flags & 0x2:
                 raise ReloadRequired("Candle removal received. Streaming stopped; reload required.")
             if live and flags:
@@ -238,6 +266,8 @@ async def consume(
             if flags & 0x4:
                 if rows:
                     rows.clear()
+                    unique_times.clear()
+                    trace("New snapshot began; discarded previous bootstrap rows.")
                 snapshot = True
             if flags & (0x8 | 0x10):
                 snapshot = False
@@ -247,7 +277,13 @@ async def consume(
                 on_candle(row)
             else:
                 rows.append(row)
+                unique_times.add(row.timestamp)
             if not live and (count >= request.event_limit or loop.time() >= deadline):
+                reason = "event limit" if count >= request.event_limit else "deadline"
+                trace(
+                    f"Bootstrap {reason}: received_events={count} retained_events={len(rows)} "
+                    f"unique_candles={len(unique_times)} snapshot_open={snapshot} transaction_pending={transaction}."
+                )
                 if snapshot or transaction:
                     raise StreamError("Bootstrap limit reached during snapshot/transaction.")
                 on_history(ordered_history(rows, request))
@@ -271,6 +307,11 @@ class TastytradeAdapter:
         from tastytrade.streamer import DXLinkStreamer
 
         config = load_runtime_config()
+        trace(
+            f"Start: symbol={request.symbol} interval={request.interval} lookback_days={request.lookback_days} "
+            f"session={'all-hours' if request.is_crypto else 'regular-hours'} "
+            f"connection_timeout={config.timeout_seconds:g}s."
+        )
         on_status("Connecting to Tastytrade DXLink...")
         # Retain timeout ownership around SDK task-group contexts, but disable its
         # deadline once connected so the stream itself can run indefinitely.
@@ -278,6 +319,7 @@ class TastytradeAdapter:
             async with managed_async_resource(Session(
                 provider_secret=config.client_secret, refresh_token=config.refresh_token
             )) as session:
+                trace("Session opened.")
                 if request.is_crypto:
                     on_status(f"Resolving {request.symbol} spot-crypto streaming symbol...")
                     instruments = await Cryptocurrency.get(session, [request.symbol])
@@ -290,25 +332,36 @@ class TastytradeAdapter:
                             "Check Tastytrade crypto availability and market-data access."
                         )
                     request = replace(request, streamer_symbol=instrument.streamer_symbol)
+                    trace(f"Crypto instrument resolved: {request.symbol} -> {safe_symbol(request.streamer_symbol)}.")
                     on_status(f"{request.symbol}: requesting all-hours candles via resolved feed symbol.")
                 async with DXLinkStreamer(session) as streamer:
                     connection.reschedule(None)
+                    trace("DXLink connection opened.")
                     try:
+                        start_time = datetime.now(UTC) - timedelta(days=request.lookback_days)
+                        trace(
+                            f"Subscribing: feed_symbol={safe_symbol(request.streamer_symbol or request.symbol)} "
+                            f"expected_event_symbol={safe_symbol(request.event_symbol)} "
+                            f"from_utc={start_time.isoformat(timespec='seconds')}."
+                        )
                         async with asyncio.timeout(config.timeout_seconds):
                             await streamer.subscribe_candle(
                                 [request.streamer_symbol or request.symbol], request.interval,
-                                datetime.now(UTC) - timedelta(days=request.lookback_days),
+                                start_time,
                                 extended_trading_hours=request.is_crypto,
                             )
+                        trace("Subscription request sent; this does not confirm data receipt.")
                         on_status("Collecting bounded history...")
                         await consume(streamer.listen(SDKCandle), request, on_history, on_candle, on_status)
                     finally:
+                        trace("Unsubscribing and closing DXLink resources.")
                         connection.reschedule(asyncio.get_running_loop().time() + config.timeout_seconds)
                         async with asyncio.timeout(config.timeout_seconds):
                             await streamer.unsubscribe_candle(
                                 request.streamer_symbol or request.symbol,
                                 request.interval, request.is_crypto,
                             )
+                        trace("Unsubscription request sent.")
 
 
 def safe_failure(exc: Exception) -> str:
@@ -362,9 +415,11 @@ class StreamController:
             await self.adapter.run(request, consumer.load, candle, self.on_status)
             raise StreamError("Feed ended. Chart stale; reload to retry.")
         except asyncio.CancelledError:
+            trace("Stream cancelled.")
             raise
         except Exception as exc:
             # UI boundary: never expose SDK exception text (may include tokens).
             message = safe_failure(exc)
+            trace(f"Stream stopped: {message}")
             self.on_status(message)
             self.on_warning(message)

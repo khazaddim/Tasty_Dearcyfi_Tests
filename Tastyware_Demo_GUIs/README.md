@@ -16,6 +16,15 @@ branch. The SDK dependencies are in
 [requirements-3.14t.lock](../Tastyware_Demo_Scripts/requirements-3.14t.lock).
 Do not install the general demo's requirements as-is.
 
+The PowerShell console prints UTC-stamped DXFeed diagnostics by default:
+connection and symbol resolution, subscription parameters, bootstrap wait
+counts, snapshot/transaction flags, and the first five and every hundredth
+event's symbol, timestamp, and flags. A sent subscription is not proof of data
+receipt, and the counts reflect SDK-decoded events, not raw network messages.
+Zero events and repeated revisions of one candle are distinguishable from an
+incomplete snapshot. SDK exception details and credentials are not printed.
+Review market symbols and timestamps before sharing console output.
+
 Offline initialization and tests:
 
 ```powershell
@@ -72,6 +81,8 @@ Source `time` is Unix milliseconds; plotting uses UTC Unix seconds.
 The adapter validates requested symbol/interval/session identity, aligned timestamps,
 finite positive OHLC prices with consistent bounds, and finite,
 nonnegative volume. Missing volume is rejected, not fabricated.
+DXFeed's canonical one-minute period `=m` is accepted alongside `=1m`; the
+instrument, interval, and session must otherwise match exactly.
 No missing bars are filled. Current candles replace values (volume is not added);
 newer candles append, including whole-interval gaps.
 
@@ -117,9 +128,18 @@ and newer append, not arbitrary historical insertion/correction.
 
 ## Opt-in live walkthrough
 
-Live verification is **BLOCKED / NOT RUN**: no authorized live session was run
-during implementation. Offline tests are not evidence of live delivery order,
-entitlements, snapshot completeness, or candle finality.
+Live verification is **BLOCKED / INCOMPLETE**. On December 8, 2026, an
+authorized BTC/USD test resolved `BTC/USD:CXTALP` and received candles with
+the canonical `=m` period, but history could not load because the SDK returned
+`volume=None`. Subsequent bounded wire-level checks confirmed that the
+requested and acknowledged field order included volume. The received raw
+volume field was `"NaN"` in 600 candle records each for BTC/USD, ETH/USD, and
+SOL/USD; in a comparison SPY subscription, 390 records had finite volume and
+one had `"NaN"`. These counts include whole received frames, not necessarily
+unique candles. The SDK maps `"NaN"` to `None`. The subscriptions were
+unsubscribed. The reason for the missing volume is not established, and no
+live chart updates were verified. Offline tests are not evidence of live
+delivery order, entitlements, snapshot completeness, or candle finality.
 
 With explicit authorization and access, during an active market:
 
@@ -134,6 +154,5 @@ With explicit authorization and access, during an active market:
 
 Record versions, market conditions, bootstrap boundary and observed results.
 Record unavailable access/data as blocked, never as a successful live test.
-Crypto tests use fake instrument lookups and feed events; live crypto candle
-availability, symbol spelling returned by the feed, and weekend updates remain
-unverified. An active quote instrument alone does not prove candle availability.
+ETH/SOL candles were received in the bounded check, but full history loading,
+live chart updates, and weekend behavior remain unverified.

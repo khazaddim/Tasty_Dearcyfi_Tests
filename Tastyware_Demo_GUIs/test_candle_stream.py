@@ -26,6 +26,34 @@ def row(offset=0):
 
 
 class CandleTests(unittest.TestCase):
+    def test_live_one_minute_symbol_normalization(self):
+        request = replace(REQUEST, symbol="BTC/USD", streamer_symbol="BTC/USD:CXTALP")
+        observed = event(event_symbol="BTC/USD:CXTALP{=m}", time=1796690460000,
+                         event_flags=4)
+        self.assertEqual(normalize(observed, request).timestamp, 1796690460)
+        self.assertEqual(normalize(event(event_symbol=request.event_symbol), request), row())
+        self.assertEqual(normalize(event(event_symbol="SPY{=m,tho=true}"), REQUEST), row())
+        for symbol in ("BTC/USD:CXTALP{=5m}", "ETH/USD:CXTALP{=m}",
+                       "BTC/USD:CXTALP{=m,tho=true}", "BTC/USD:CXTALP{=mm}"):
+            with self.subTest(symbol=symbol), self.assertRaises(StreamError):
+                normalize(event(event_symbol=symbol), request)
+        with self.assertRaises(StreamError):
+            normalize(observed, replace(request, interval="5m"))
+        with self.assertRaises(StreamError):
+            normalize(event(event_symbol="SPY{=m}"), REQUEST)
+
+    def test_live_sdk_crypto_candle_missing_volume_is_rejected(self):
+        from tastytrade.dxfeed import Candle as SDKCandle
+
+        observed = SDKCandle(
+            event_symbol="BTC/USD:CXTALP{=m}", event_time=0, event_flags=4,
+            index=0, time=1796690460000, sequence=0, count=1,
+            open="100", high="102", low="99", close="101", volume=None,
+        )
+        request = replace(REQUEST, symbol="BTC/USD", streamer_symbol="BTC/USD:CXTALP")
+        with self.assertRaisesRegex(StreamError, "missing or nonnumeric"):
+            normalize(observed, request)
+
     def test_normalization_and_validation(self):
         self.assertEqual(row().timestamp, 1800000000)
         for fields in ({"event_symbol": "QQQ{=1m,tho=true}"},
@@ -58,6 +86,18 @@ class CandleTests(unittest.TestCase):
 
 
 class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_canonical_crypto_symbols_through_bootstrap(self):
+        request = replace(REQUEST, symbol="BTC/USD", streamer_symbol="BTC/USD:CXTALP")
+        history = []
+        async def events():
+            yield event(1, event_symbol="BTC/USD:CXTALP{=m}", event_flags=4)
+            yield event(0, event_symbol="BTC/USD:CXTALP{=m}", event_flags=8)
+            await asyncio.Event().wait()
+        with self.assertRaisesRegex(StreamError, "idle timeout"):
+            await consume(events(), replace(request, bootstrap_seconds=1, idle_seconds=0.03),
+                          history.append, lambda _: None, lambda _: None)
+        self.assertEqual(history, [[row(), row(1)]])
+
     async def test_bootstrap_preserves_pending_read_and_live_transition(self):
         closed = asyncio.Event()
         loaded = asyncio.Event()
@@ -104,6 +144,25 @@ class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(1)
             with self.subTest(flags=flags), self.assertRaises(StreamError):
                 await consume(events(), REQUEST, lambda _: None, lambda _: None, lambda _: None)
+
+    async def test_insufficient_history_diagnostics_report_counts_and_flags(self):
+        for event_count in (0, 1):
+            async def events():
+                if event_count:
+                    yield event(event_flags=0)
+                await asyncio.sleep(1)
+
+            with self.subTest(event_count=event_count), patch(
+                "Tastyware_Demo_GUIs.candle_stream.trace"
+            ) as trace:
+                with self.assertRaisesRegex(StreamError, "Insufficient history"):
+                    await consume(events(), REQUEST, lambda _: None, lambda _: None, lambda _: None)
+                messages = "\n".join(call.args[0] for call in trace.call_args_list)
+                self.assertIn(f"received_events={event_count}", messages)
+                self.assertIn(f"unique_candles={event_count}", messages)
+                self.assertIn("snapshot_open=False transaction_pending=False", messages)
+                if event_count:
+                    self.assertIn("time_ms=1800000000000 flags=0x0", messages)
 
     async def test_transaction_flags_cannot_mutate_live_chart(self):
         applied = []
@@ -162,8 +221,10 @@ class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
                     raise failure
             messages, warnings = [], []
             controller = StreamController(MagicMock(), Adapter(), messages.append, warnings.append)
-            await controller.start(REQUEST)
-            await controller.task
+            with patch("Tastyware_Demo_GUIs.candle_stream.trace") as trace:
+                await controller.start(REQUEST)
+                await controller.task
+            self.assertNotIn("secret-token", str(trace.call_args_list))
             self.assertEqual(len(warnings), 1)
             self.assertNotIn("secret-token", warnings[0])
 
@@ -270,6 +331,7 @@ class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
 
 class RealChartTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_chart_streaming_and_warning_popup(self):
+        import dearcygui as dcg
         from .tastytrade_demo import TastytradeDemo
         app = TastytradeDemo()
         consumer = ChartConsumer(app.chart, REQUEST)
@@ -289,7 +351,8 @@ class RealChartTests(unittest.IsolatedAsyncioTestCase):
             app.dismiss()
             self.assertFalse(app.warning.show)
             for symbol in CRYPTO_SYMBOLS:
-                await app.select_crypto(None, None, symbol)
+                button = dcg.Button(app.C, label=symbol, user_data=symbol, parent=app.warning)
+                await dcg.Callback(app.select_crypto)(button, button, False)
                 self.assertEqual(app.request().symbol, symbol)
                 self.assertTrue(app.request().is_crypto)
                 self.assertIsNone(app.controller.task)
