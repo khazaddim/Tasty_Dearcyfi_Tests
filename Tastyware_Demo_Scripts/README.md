@@ -149,6 +149,38 @@ interval, and extended-hours setting used for subscription. Candle subscription,
 collection, and unsubscription each have a separate per-attempt timeout budget;
 the overall collection deadline is checked between attempts.
 
+#### Candle event diagnostics
+
+[07_1_stream_candle_diagnostics.py](./07_1_stream_candle_diagnostics.py) captures
+raw DXLink candle events before SDK validation, including removals and snapshot
+markers. It defaults to SPY, one-minute regular-hours candles and seven days of
+history, then stops at 10,000 events or 30 seconds. It prints each event in
+arrival order with the raw flags, index, sequence, timestamp, requested-start
+offset, snapshot state, and OHLCV. `after_snapshot` means the observed snapshot
+end and pending transaction have completed; `unconfirmed` does not assume live
+or historical status. Outputs may contain market data; review before sharing.
+
+```powershell
+$env:TASTYTRADE_ENV = 'production'
+.\.venv\Scripts\python.exe .\Tastyware_Demo_Scripts\07_1_stream_candle_diagnostics.py
+```
+
+Optional environment settings: `TASTYTRADE_SYMBOL` (equity/ETF),
+`TASTYTRADE_CANDLE_INTERVAL` (`1m` or `5m`),
+`TASTYTRADE_CANDLE_LOOKBACK_DAYS` (1-30),
+`TASTYTRADE_CANDLE_EVENT_LIMIT` (1-50,000),
+`TASTYTRADE_STREAM_TIMEOUT_SECONDS`, and
+`TASTYTRADE_CANDLE_EXTENDED_HOURS` (`true`/`false`). The event limit can stop
+capture before the snapshot boundary; the summary reports this and any events
+suppressed in an already-received frame. An empty timeout exits unsuccessfully.
+The raw decoder uses the SDK 13.2.3 requested field order; it does not verify
+the server's negotiated field order, so this is not a raw-wire schema audit.
+In an authorized SPY check on December 8, 2026 UTC, 1,951 events were
+printed. The final snapshot event had `REMOVE_EVENT` and `SNAPSHOT_END`,
+matched the requested start time exactly, and carried `NaN` OHLCV. No later
+events arrived during the bounded wait. This is consistent with the documented
+snapshot boundary marker, not evidence that a plotted candle was deleted.
+
 ### Phase 3 — Options and safe order preview (implemented)
 
 | Script | Status | Command | Inputs | Expected output / failures |

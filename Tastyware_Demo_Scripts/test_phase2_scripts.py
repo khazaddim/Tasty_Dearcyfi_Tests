@@ -24,8 +24,109 @@ from Tastyware_Demo_Scripts.demo_shared import (
 SCRIPT_05 = importlib.import_module("Tastyware_Demo_Scripts.05_market_data_snapshot")
 SCRIPT_06 = importlib.import_module("Tastyware_Demo_Scripts.06_stream_quotes")
 SCRIPT_07 = importlib.import_module("Tastyware_Demo_Scripts.07_historical_candles")
+SCRIPT_07_1 = importlib.import_module("Tastyware_Demo_Scripts.07_1_stream_candle_diagnostics")
 SCRIPT_08 = importlib.import_module("Tastyware_Demo_Scripts.08_account_transaction_history")
 SCRIPT_09 = importlib.import_module("Tastyware_Demo_Scripts.09_account_value_history")
+
+
+class CandleDiagnosticTest(unittest.TestCase):
+    def test_snapshot_boundary_and_removal_are_preserved(self) -> None:
+        from Tastyware_Demo_Scripts.collector_core import decode_events
+
+        start = datetime(2026, 12, 1, tzinfo=UTC)
+        diagnostic = SCRIPT_07_1.CandleDiagnostic(3, start)
+        def raw_event(time, index, flags, volume):
+            fields = {
+                "eventSymbol": "SPY{=m,tho=true}", "eventTime": 0, "eventFlags": flags,
+                "index": index, "time": time, "sequence": 0, "count": 1,
+                "volume": volume, "open": 100, "high": 102, "low": 99, "close": 101,
+            }
+            return decode_events("Candle", [fields], start)[0]
+
+        start_ms = int(start.timestamp() * 1000)
+        output = StringIO()
+        with patch("sys.stdout", output):
+            diagnostic.receive(raw_event(start_ms + 60000, 123, 4, 10))
+            diagnostic.receive(raw_event(start_ms, 0, 0xA, "NaN"))
+            diagnostic.receive(raw_event(start_ms + 120000, 456, 0, 20))
+            diagnostic.receive(raw_event(start_ms + 180000, 789, 0, 20))
+        lines = output.getvalue().splitlines()
+        self.assertIn("phase=snapshot", lines[1])
+        self.assertIn("flags=0xa flags_decoded=REMOVE_EVENT,SNAPSHOT_END", lines[1])
+        self.assertIn("arrival_vs_previous=older from_time_delta_ms=0", lines[1])
+        self.assertIn("volume='NaN'", lines[1])
+        self.assertIn("phase=after_snapshot", lines[2])
+        self.assertEqual(diagnostic.removals, 1)
+        self.assertEqual(diagnostic.suppressed, 1)
+        self.assertTrue(diagnostic.done.is_set())
+
+    def test_snapshot_end_waits_for_transaction(self) -> None:
+        from Tastyware_Demo_Scripts.collector_core import decode_events
+
+        start = datetime(2026, 12, 1, tzinfo=UTC)
+        diagnostic = SCRIPT_07_1.CandleDiagnostic(3, start)
+        fields = {"eventSymbol": "SPY", "eventFlags": 0xD, "time": 1}
+        with patch("sys.stdout", new_callable=StringIO) as output:
+            diagnostic.receive(decode_events("Candle", [fields], start)[0])
+            self.assertFalse(diagnostic.snapshot_complete)
+            diagnostic.receive(decode_events("Candle", [{**fields, "eventFlags": 0}], start)[0])
+            diagnostic.receive(decode_events("Candle", [{**fields, "eventFlags": 0}], start)[0])
+        self.assertIn("phase=snapshot", output.getvalue().splitlines()[1])
+        self.assertIn("phase=after_snapshot", output.getvalue().splitlines()[2])
+
+
+class CandleDiagnosticLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unsubscribes_after_limit_and_reports_raw_events(self) -> None:
+        from Tastyware_Demo_Scripts.collector_core import decode_events
+
+        config = load_runtime_config({"Tasty_SECRET": "test", "Tasty_Refresh": "test",
+                                      "TASTYTRADE_ENV": "production"})
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+        streamer = MagicMock()
+        streamer.__aenter__ = AsyncMock(return_value=streamer)
+        streamer.__aexit__ = AsyncMock(return_value=False)
+        streamer.unsubscribe_candle = AsyncMock()
+        def make_streamer(_session, receive):
+            async def subscribe(*_args):
+                receive(decode_events("Candle", [
+                    {"eventSymbol": "SPY{=m,tho=true}", "eventFlags": 0xE,
+                     "time": 1796083200000, "index": 0},
+                ], datetime.now(UTC))[0])
+            streamer.subscribe_candle = AsyncMock(side_effect=subscribe)
+            return streamer
+        output = StringIO()
+        with patch.object(SCRIPT_07_1, "load_runtime_config", return_value=config), \
+             patch.object(SCRIPT_07_1, "Session", return_value=session), \
+             patch.object(SCRIPT_07_1, "RawMarketStreamer", side_effect=make_streamer), \
+             patch.dict(os.environ, {"TASTYTRADE_SYMBOL": "SPY",
+                                     "TASTYTRADE_CANDLE_EVENT_LIMIT": "1"}, clear=True), \
+             patch("sys.stdout", output):
+            self.assertEqual(await SCRIPT_07_1.run_diagnostic(), 0)
+        streamer.unsubscribe_candle.assert_awaited_once_with("SPY", "1m", False)
+        self.assertIn("completion=event_limit events_printed=1 removals=1", output.getvalue())
+
+    async def test_empty_timeout_unsubscribes_and_fails(self) -> None:
+        config = load_runtime_config({"Tasty_SECRET": "test", "Tasty_Refresh": "test",
+                                      "TASTYTRADE_ENV": "production"})
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+        streamer = MagicMock()
+        streamer.__aenter__ = AsyncMock(return_value=streamer)
+        streamer.__aexit__ = AsyncMock(return_value=False)
+        streamer.subscribe_candle = AsyncMock()
+        streamer.unsubscribe_candle = AsyncMock()
+        output = StringIO()
+        with patch.object(SCRIPT_07_1, "load_runtime_config", return_value=config), \
+             patch.object(SCRIPT_07_1, "Session", return_value=session), \
+             patch.object(SCRIPT_07_1, "RawMarketStreamer", return_value=streamer), \
+             patch.dict(os.environ, {"TASTYTRADE_STREAM_TIMEOUT_SECONDS": "0.01"}, clear=True), \
+             patch("sys.stdout", output):
+            self.assertEqual(await SCRIPT_07_1.run_diagnostic(), 1)
+        streamer.unsubscribe_candle.assert_awaited_once_with("SPY", "1m", False)
+        self.assertIn("completion=timeout events_printed=0", output.getvalue())
 
 
 class Phase2SnapshotTest(unittest.TestCase):
