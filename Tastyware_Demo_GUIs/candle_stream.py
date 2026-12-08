@@ -81,6 +81,7 @@ class StreamRequest:
 class CandleEvent(Protocol):
     event_symbol: str
     event_flags: int
+    index: int
     time: int
     open: object
     high: object
@@ -102,11 +103,15 @@ class Candle:
         return {name: getattr(self, name) for name in ("open", "high", "low", "close", "volume")}
 
 
-def normalize(event: CandleEvent, request: StreamRequest) -> Candle:
+def validate_identity(event: CandleEvent, request: StreamRequest) -> None:
     expected = request.event_symbol
     canonical = expected.replace("{=1m", "{=m", 1) if request.interval == "1m" else expected
     if event.event_symbol not in (expected, canonical):
         raise StreamError("Candle identity differs from the requested symbol/interval/session.")
+
+
+def normalize(event: CandleEvent, request: StreamRequest) -> Candle:
+    validate_identity(event, request)
     try:
         timestamp = float(event.time) / 1000
         prices = [float(getattr(event, name)) for name in ("open", "high", "low", "close")]
@@ -204,12 +209,21 @@ async def consume(
     """Keep a pending read across quiet-period boundaries; never cancel the iterator."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + request.bootstrap_seconds
-    rows: list[Candle] = []
+    rows: dict[int, Candle] = {}
     snapshot = False
     transaction = False
+    snapshot_end: str | None = None
     live = False
     count = 0
-    unique_times: set[float] = set()
+
+    def finish_history(reason: str) -> None:
+        nonlocal live
+        history = ordered_history(list(rows.values()), request)
+        trace(f"Bootstrap complete: reason={reason} unique_candles={len(history)}; history is partial.")
+        on_history(history)
+        on_status(f"Streaming; history PARTIAL ({reason}, not complete market coverage).")
+        live = True
+
     trace(
         f"Bootstrap started: deadline={request.bootstrap_seconds:g}s "
         f"quiet={request.quiet_seconds:g}s limit={request.event_limit}; "
@@ -229,19 +243,16 @@ async def consume(
                 trace(
                     f"Bootstrap wait: elapsed={request.bootstrap_seconds - max(0, deadline - loop.time()):.1f}s "
                     f"received_events={count} retained_events={len(rows)} "
-                    f"unique_candles={len(unique_times)} snapshot_open={snapshot} transaction_pending={transaction}."
+                    f"unique_candles={len({row.timestamp for row in rows.values()})} "
+                    f"snapshot_open={snapshot} transaction_pending={transaction}."
                 )
                 if snapshot or transaction:
                     if loop.time() >= deadline:
                         raise StreamError("Incomplete snapshot/transaction at bootstrap timeout.")
                     continue
-                if len({row.timestamp for row in rows}) < 2 and loop.time() < deadline:
+                if len({row.timestamp for row in rows.values()}) < 2 and loop.time() < deadline:
                     continue
-                history = ordered_history(rows, request)
-                trace(f"Bootstrap complete on quiet/deadline boundary: unique_candles={len(history)}; history is partial.")
-                on_history(history)
-                on_status("Streaming; history PARTIAL (quiet/timeout boundary, not provider finality).")
-                live = True
+                finish_history("quiet/timeout boundary")
                 continue
             try:
                 event = pending.result()
@@ -254,41 +265,55 @@ async def consume(
                     f"{'Live' if live else 'Bootstrap'} event #{count}: "
                     f"symbol={safe_symbol(event.event_symbol)} time_ms={event.time} flags=0x{flags:x}."
                 )
-            if flags & 0x2:
+            validate_identity(event, request)
+            if flags & ~0x5F:
+                raise StreamError("Unsupported candle event flags.")
+            if live and flags & 0x2:
                 raise ReloadRequired("Candle removal received. Streaming stopped; reload required.")
             if live and flags:
                 raise ReloadRequired(
                     "Snapshot/transaction flags received during streaming. "
                     "Chart unchanged for this event; reload required."
                 )
-            if flags & ~0x5D:
-                raise StreamError("Unsupported candle event flags.")
             if flags & 0x4:
                 if rows:
                     rows.clear()
-                    unique_times.clear()
                     trace("New snapshot began; discarded previous bootstrap rows.")
                 snapshot = True
+                snapshot_end = None
             if flags & (0x8 | 0x10):
-                snapshot = False
+                if not snapshot or flags & 0x18 == 0x18:
+                    raise StreamError("Unexpected or conflicting snapshot end flags.")
+                snapshot_end = "SNAPSHOT_SNIP" if flags & 0x10 else "SNAPSHOT_END"
             transaction = bool(flags & 0x1)
-            row = normalize(event, request)
-            if live:
-                on_candle(row)
+            if flags & 0x2:
+                if not snapshot:
+                    raise ReloadRequired("Candle removal received. Streaming stopped; reload required.")
+                if not isinstance(event.index, int) or isinstance(event.index, bool):
+                    raise StreamError("Candle event index must be an integer.")
+                rows.pop(event.index, None)
             else:
-                rows.append(row)
-                unique_times.add(row.timestamp)
+                row = normalize(event, request)
+                if live:
+                    on_candle(row)
+                else:
+                    if not isinstance(event.index, int) or isinstance(event.index, bool):
+                        raise StreamError("Candle event index must be an integer.")
+                    rows.pop(event.index, None)
+                    rows[event.index] = row
+            if not live and snapshot_end is not None and not transaction:
+                snapshot = False
+                finish_history(snapshot_end)
             if not live and (count >= request.event_limit or loop.time() >= deadline):
                 reason = "event limit" if count >= request.event_limit else "deadline"
                 trace(
                     f"Bootstrap {reason}: received_events={count} retained_events={len(rows)} "
-                    f"unique_candles={len(unique_times)} snapshot_open={snapshot} transaction_pending={transaction}."
+                    f"unique_candles={len({row.timestamp for row in rows.values()})} "
+                    f"snapshot_open={snapshot} transaction_pending={transaction}."
                 )
                 if snapshot or transaction:
                     raise StreamError("Bootstrap limit reached during snapshot/transaction.")
-                on_history(ordered_history(rows, request))
-                on_status("Streaming; history PARTIAL (bootstrap limit reached).")
-                live = True
+                finish_history("bootstrap limit reached")
             pending = asyncio.create_task(anext(events))
     finally:
         pending.cancel()

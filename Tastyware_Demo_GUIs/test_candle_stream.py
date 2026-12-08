@@ -16,6 +16,7 @@ REQUEST = StreamRequest(quiet_seconds=0.01, bootstrap_seconds=0.05)
 def event(offset=0, **kwargs):
     values = dict(event_symbol=REQUEST.event_symbol, event_flags=0,
                   time=1800000000000 + offset * 60000,
+                  index=1800000000000 + offset * 60000,
                   open=100, high=102, low=99, close=101, volume=50)
     values.update(kwargs)
     return SimpleNamespace(**values)
@@ -86,6 +87,89 @@ class CandleTests(unittest.TestCase):
 
 
 class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_boundary_loads_immediately_and_keeps_same_stream(self):
+        from tastytrade.dxfeed import Candle as SDKCandle
+
+        history, live, status = [], [], []
+        boundary = SDKCandle.model_validate({
+            "eventSymbol": "SPY{=m,tho=true}", "eventTime": 0, "eventFlags": 0xA,
+            "index": 7714151610502348800, "time": 1796090884734, "sequence": 0,
+            "count": 0, "open": "NaN", "high": "NaN", "low": "NaN",
+            "close": "NaN", "volume": "NaN",
+        })
+        async def events():
+            yield event(1, event_flags=4)
+            yield event(0)
+            yield boundary
+            self.assertEqual(history, [[row(), row(1)]])
+            yield event(2)
+        with self.assertRaisesRegex(StreamError, "channel closed"):
+            await consume(events(), replace(REQUEST, bootstrap_seconds=5, quiet_seconds=4, event_limit=3),
+                          history.append, live.append, status.append)
+        self.assertEqual(live, [row(2)])
+        self.assertIn("PARTIAL (SNAPSHOT_END", status[0])
+
+    async def test_snapshot_removes_matching_index_without_removing_same_time_other_index(self):
+        history = []
+        async def events():
+            yield event(1, event_flags=4)
+            yield event(0, index=10, volume=60)
+            yield event(0, index=11, volume=70)
+            yield event(0, index=11, event_flags=2, volume=None)
+            yield event(index=12, time=1796090884734, event_flags=0xA, volume=None)
+            await asyncio.Event().wait()
+        with self.assertRaisesRegex(StreamError, "idle timeout"):
+            await consume(events(), replace(REQUEST, bootstrap_seconds=1, idle_seconds=0.03),
+                          history.append, lambda _: None, lambda _: None)
+        self.assertEqual(history, [[replace(row(), volume=60), row(1)]])
+
+    async def test_snapshot_end_waits_for_pending_transaction_and_snip_is_partial(self):
+        history, status = [], []
+        async def events():
+            yield event(1, event_flags=4)
+            yield event(0, event_flags=0x11)
+            self.assertEqual(history, [])
+            yield event(0, volume=90)
+            self.assertEqual(history, [[replace(row(), volume=90), row(1)]])
+            await asyncio.Event().wait()
+        with self.assertRaisesRegex(StreamError, "idle timeout"):
+            await consume(events(), replace(REQUEST, bootstrap_seconds=1, idle_seconds=0.03),
+                          history.append, lambda _: None, status.append)
+        self.assertIn("PARTIAL", status[0])
+        self.assertIn("SNIP", status[0])
+
+    async def test_snapshot_end_with_unfinished_transaction_times_out_without_loading(self):
+        history = []
+        async def events():
+            yield event(1, event_flags=4)
+            yield event(0, event_flags=0x9)
+            await asyncio.Event().wait()
+        with self.assertRaisesRegex(StreamError, "Incomplete snapshot/transaction"):
+            await consume(events(), REQUEST, history.append, lambda _: None, lambda _: None)
+        self.assertEqual(history, [])
+
+    async def test_snapshot_marker_identity_empty_snapshot_and_live_removal(self):
+        async def wrong_symbol():
+            yield event(1, event_flags=4)
+            yield event(0)
+            yield event(event_symbol="QQQ{=m,tho=true}", event_flags=0xA, volume=None)
+        with self.assertRaisesRegex(StreamError, "identity"):
+            await consume(wrong_symbol(), REQUEST, lambda _: None, lambda _: None, lambda _: None)
+
+        async def empty_snapshot():
+            yield event(event_flags=0xE, volume=None)
+        with self.assertRaisesRegex(StreamError, "Insufficient history"):
+            await consume(empty_snapshot(), REQUEST, lambda _: None, lambda _: None, lambda _: None)
+
+        applied = []
+        async def live_removal():
+            yield event(1, event_flags=4)
+            yield event(0, event_flags=8)
+            yield event(0, event_flags=2, volume=None)
+        with self.assertRaises(ReloadRequired):
+            await consume(live_removal(), REQUEST, lambda _: None, applied.append, lambda _: None)
+        self.assertEqual(applied, [])
+
     async def test_canonical_crypto_symbols_through_bootstrap(self):
         request = replace(REQUEST, symbol="BTC/USD", streamer_symbol="BTC/USD:CXTALP")
         history = []

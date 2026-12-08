@@ -24,10 +24,11 @@
 - [x] 4.1 Run focused adapter, GUI lifecycle, and existing Tastytrade compatibility tests; record the exact commands and results.
 - [ ] 4.2 With explicit user authorization and available credentials, entitlements, and active data, run the documented live walkthrough for history, current-candle revision, new candle, status, and cleanup; record observed outcomes without secrets. If access or market conditions prevent it, record the live check as blocked rather than claiming success.
 
-Live verification is incomplete: an authorized BTC/USD test received candles
-but could not load history because the SDK returned missing volume. The
-subscription was cleaned up. The older-candle popup/reload policy is covered
-by the offline real-chart test.
+Live verification is incomplete: an authorized SPY test loaded 1,950 history
+candles into DearCyFi on snapshot completion and cleaned up its subscription;
+no live revision or append arrived during the bounded check. An earlier BTC/USD
+test could not load history because the SDK returned missing volume. The
+older-candle popup/reload policy is covered by the offline real-chart test.
 
 ## 5. Weekend crypto extension
 

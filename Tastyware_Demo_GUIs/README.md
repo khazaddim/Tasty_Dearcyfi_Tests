@@ -64,11 +64,15 @@ bootstrap events (configurable in `StreamRequest`, maximum 50,000), and a
 `TASTYTRADE_TIMEOUT_SECONDS` (default 30 seconds).
 Timeouts must be finite and positive and quiet period cannot exceed bootstrap.
 
-History is always **PARTIAL**. A quiet period or event limit is not proof of
-snapshot completion or complete market coverage. Initial history is sorted;
-duplicate timestamp keys use the latest accepted arrival. At least two candles
-and an inferred median cadence equal to the requested interval are required.
-Sparse history can be rejected rather than corrupting the chart cadence.
+History is always **PARTIAL**, even when DXFeed reports snapshot completion:
+completion is not proof of complete market coverage. The adapter loads
+immediately on `SNAPSHOT_END` or `SNAPSHOT_SNIP` after any pending transaction
+completes, then continues listening on the same subscription. If no snapshot
+begins, a quiet period or event limit can still end bootstrap; neither proves
+provider completion. Initial history is sorted; duplicate timestamp keys use
+the latest accepted arrival. At least two candles and an inferred median
+cadence equal to the requested interval are required. Sparse history can be
+rejected rather than corrupting the chart cadence.
 
 For crypto, the adapter looks up the active `Cryptocurrency` instrument and uses
 its returned streaming symbol for subscription, validation, and unsubscription.
@@ -86,11 +90,14 @@ instrument, interval, and session must otherwise match exactly.
 No missing bars are filled. Current candles replace values (volume is not added);
 newer candles append, including whole-interval gaps.
 
-Bootstrap tracks snapshot begin/end and pending transaction flags. If they are
-still incomplete at a limit, loading stops. Removal events and nonzero live
-snapshot/transaction flags stop with reload guidance; this is intentionally not
-a complete DXFeed indexed-event model. Unexpected older live events can be late
-backfill or corrections; this app does not claim which.
+Bootstrap tracks snapshot begin/end and pending transaction flags. Snapshot
+removals remove the matching indexed bootstrap event; an unknown index is a
+no-op, including the observed start-boundary marker. Marker OHLCV is not
+plotted. If a snapshot or transaction is incomplete at a limit, loading stops.
+Live removals and nonzero live snapshot/transaction flags stop with reload
+guidance; this is intentionally not a complete DXFeed indexed-event model.
+Unexpected older live events can be late backfill or corrections; this app
+does not claim which.
 
 SDK `Candle` validates decoded data, converts some invalid OHLC to zero, and
 `Event.from_stream` can skip validation failures. This adapter rejects zero
@@ -128,8 +135,12 @@ and newer append, not arbitrary historical insertion/correction.
 
 ## Opt-in live walkthrough
 
-Live verification is **BLOCKED / INCOMPLETE**. On December 8, 2026, an
-authorized BTC/USD test resolved `BTC/USD:CXTALP` and received candles with
+Live verification is **INCOMPLETE**. On December 8, 2026, a bounded SPY
+adapter-to-DearCyFi test loaded 1,950 historical candles immediately after
+`SNAPSHOT_END` and unsubscribed cleanly. No live revisions or appends arrived
+during the 25-second check, so they remain unverified.
+
+An earlier authorized BTC/USD test resolved `BTC/USD:CXTALP` and received candles with
 the canonical `=m` period, but history could not load because the SDK returned
 `volume=None`. Subsequent bounded wire-level checks confirmed that the
 requested and acknowledged field order included volume. The received raw
@@ -137,9 +148,9 @@ volume field was `"NaN"` in 600 candle records each for BTC/USD, ETH/USD, and
 SOL/USD; in a comparison SPY subscription, 390 records had finite volume and
 one had `"NaN"`. These counts include whole received frames, not necessarily
 unique candles. The SDK maps `"NaN"` to `None`. The subscriptions were
-unsubscribed. The reason for the missing volume is not established, and no
-live chart updates were verified. Offline tests are not evidence of live
-delivery order, entitlements, snapshot completeness, or candle finality.
+unsubscribed. The reason for the missing volume is not established. Offline
+tests are not evidence of live delivery order, entitlements, snapshot
+completeness, or candle finality.
 
 With explicit authorization and access, during an active market:
 
