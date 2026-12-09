@@ -1,4 +1,11 @@
-"""Validated DXFeed candles and a single-subscription test adapter."""
+"""Load bounded DXFeed history and continue streaming on the same subscription.
+
+``TastytradeAdapter`` owns the session and subscription, ``consume`` validates
+and separates historical from live events, and ``ChartConsumer`` applies the
+result to DearCyFi. ``StreamController`` owns the task and reports failures to
+the GUI. This is a conservative test adapter, not a complete implementation
+of DXFeed's indexed-event model or a guarantee of complete market history.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +13,7 @@ import asyncio
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import Protocol
@@ -26,7 +33,7 @@ class ReloadRequired(StreamError):
     """The chart cannot safely consume this event incrementally."""
 
 
-CRYPTO_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
+CANDLE_WEIGHT = 0.35
 
 
 def trace(message: str) -> None:
@@ -39,6 +46,16 @@ def safe_symbol(symbol: str) -> str:
 
 @dataclass(frozen=True)
 class StreamRequest:
+    """Describe the instrument and bound bootstrap and live waiting times.
+
+    ``lookback_days`` specifies the subscription's UTC start time, not a
+    promise that the provider will return that much history. Bootstrap ends on
+    a completed snapshot, a quiet period, or a deadline/event limit; live
+    waiting uses ``idle_seconds``. Defaults are a 15-second bootstrap deadline,
+    a 2-second quiet period, 10,000 received events, and 120 seconds of live
+    inactivity.
+    """
+
     symbol: str = "SPY"
     interval: str = "1m"
     lookback_days: int = 7
@@ -46,13 +63,11 @@ class StreamRequest:
     quiet_seconds: float = 2
     event_limit: int = 10000
     idle_seconds: float = 120
-    streamer_symbol: str | None = None
+    extended_trading_hours: bool = False
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[A-Z][A-Z0-9./-]{0,19}", self.symbol):
-            raise StreamError("Enter an equity/ETF symbol or BTC/USD, ETH/USD, SOL/USD.")
-        if self.symbol.endswith("/USD") and not self.is_crypto:
-            raise StreamError("Supported spot crypto symbols are BTC/USD, ETH/USD, and SOL/USD.")
+        if not re.fullmatch(r"[A-Z][A-Z0-9./-]{0,19}", self.symbol) or self.symbol.endswith("/USD"):
+            raise StreamError("Enter an equity/ETF symbol; crypto pairs are not supported.")
         if self.interval not in ("1m", "5m"):
             raise StreamError("Supported intervals are 1m and 5m.")
         if not 1 <= self.lookback_days <= 30 or not 2 <= self.event_limit <= 50000:
@@ -68,14 +83,9 @@ class StreamRequest:
         return 60 if self.interval == "1m" else 300
 
     @property
-    def is_crypto(self) -> bool:
-        return self.symbol in CRYPTO_SYMBOLS
-
-    @property
     def event_symbol(self) -> str:
-        symbol = self.streamer_symbol or self.symbol
-        session = "" if self.is_crypto else ",tho=true"
-        return f"{symbol}{{={self.interval}{session}}}"
+        session = "" if self.extended_trading_hours else ",tho=true"
+        return f"{self.symbol}{{={self.interval}{session}}}"
 
 
 class CandleEvent(Protocol):
@@ -104,6 +114,7 @@ class Candle:
 
 
 def validate_identity(event: CandleEvent, request: StreamRequest) -> None:
+    """Reject the wrong feed symbol, interval, or session; accept DXFeed's =m alias."""
     expected = request.event_symbol
     canonical = expected.replace("{=1m", "{=m", 1) if request.interval == "1m" else expected
     if event.event_symbol not in (expected, canonical):
@@ -111,6 +122,13 @@ def validate_identity(event: CandleEvent, request: StreamRequest) -> None:
 
 
 def normalize(event: CandleEvent, request: StreamRequest) -> Candle:
+    """Validate a data-bearing event and convert Unix milliseconds to seconds.
+
+    Require interval-aligned positive timestamps, finite positive OHLC values
+    with consistent bounds, and finite nonnegative volume. Missing volume is
+    rejected rather than fabricated. Removal markers bypass this function;
+    their OHLCV fields need not describe a candle.
+    """
     validate_identity(event, request)
     try:
         timestamp = float(event.time) / 1000
@@ -133,6 +151,11 @@ def normalize(event: CandleEvent, request: StreamRequest) -> Candle:
 
 
 def ordered_history(rows: Sequence[Candle], request: StreamRequest) -> list[Candle]:
+    """Sort history and keep the latest retained arrival per timestamp.
+
+    At least two distinct candles are needed, and their median spacing must
+    match the requested interval. Gaps are preserved rather than filled.
+    """
     ordered = sorted({row.timestamp: row for row in rows}.values(), key=lambda row: row.timestamp)
     if len(ordered) < 2:
         raise StreamError("Insufficient history: need at least two candles. Try a longer lookback.")
@@ -144,6 +167,8 @@ def ordered_history(rows: Sequence[Candle], request: StreamRequest) -> list[Cand
 
 class Axis(Protocol):
     def fit(self) -> None: ...
+    min: float
+    max: float
 
 
 class Chart(Protocol):
@@ -156,24 +181,39 @@ class Chart(Protocol):
 
 
 class ChartConsumer:
+    """Load sorted history, then apply only safe incremental chart mutations."""
+
     def __init__(self, chart: Chart, request: StreamRequest):
         self.chart = chart
         self.request = request
         self.latest: Candle | None = None
 
     def load(self, rows: Sequence[Candle]) -> None:
+        """Replace chart data and establish the latest candle for live updates."""
         history = ordered_history(rows, self.request)
         self.chart.set_data(
             dates=[row.timestamp for row in history],
             volume=[row.volume for row in history],
             **{name + "s": [getattr(row, name) for row in history]
                for name in ("open", "high", "low", "close")},
+            candle_weight=CANDLE_WEIGHT,
         )
         self.latest = history[-1]
-        self.chart.X1.fit()
+        window_start = max(history[0].timestamp, history[-1].timestamp - 5 * 24 * 60 * 60)
+        window_end = history[-1].timestamp + self.request.seconds
+        self.chart.X1.min = window_start
+        self.chart.X1.max = window_end
         self.chart.Y1.fit()
 
     def apply(self, row: Candle) -> str:
+        """Ignore duplicates, replace the current candle, or append a newer one.
+
+        A revision replaces OHLCV, including volume; it is not accumulated.
+        Newer timestamps may have gaps. An older timestamp could be a late
+        backfill or correction, so stop without changing the chart and require
+        a reload. Also require a reload if DearCyFi rejects the current-candle
+        interval match.
+        """
         latest = self.latest
         if latest is None:
             raise StreamError("Load history before applying live candles.")
@@ -206,7 +246,33 @@ async def consume(
     on_candle: Callable[[Candle], None],
     on_status: Callable[[str], None],
 ) -> None:
-    """Keep a pending read across quiet-period boundaries; never cancel the iterator."""
+    """Bootstrap history, then forward live events from the same iterator.
+
+    During bootstrap, retain normalized candles by DXFeed event index. A new
+    SNAPSHOT_BEGIN (0x04) clears any previous bootstrap rows. SNAPSHOT_END
+    (0x08) or SNAPSHOT_SNIP (0x10) ends the snapshot, but loading waits until
+    TX_PENDING (0x01) is clear. Conflicting or unexpected end flags fail.
+    REMOVE_EVENT (0x02) removes its index during a snapshot; an unknown index
+    is a no-op. An observed start-boundary marker can combine removal and end
+    flags with invalid OHLCV, so it is handled as a removal, not plotted.
+    An end flag alone does not imply the event is a removal marker.
+
+    Without an open snapshot or pending transaction, a quiet period, deadline,
+    or event limit can also finish bootstrap if usable history was received.
+    An incomplete snapshot or transaction at a limit fails instead. Retained
+    rows are deduplicated by timestamp, sorted, and validated before
+    ``on_history`` is called. Every result is labeled PARTIAL, including
+    SNAPSHOT_END: it does not prove full market coverage. The same subscription
+    then delivers events to ``on_candle``; there is no second subscription or
+    automatic reconnect. SDK-decoded events are all this adapter can inspect;
+    it cannot recover malformed events the SDK has already skipped.
+
+    In live mode, removals and any nonzero flags require a reload rather than
+    attempting indexed corrections. Invalid identity, data or flags, a closed
+    feed, a live idle timeout, and callback errors stop consumption. One pending
+    read remains active across quiet-period waits; on exit it is cancelled and
+    awaited and the iterator is closed.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + request.bootstrap_seconds
     rows: dict[int, Candle] = {}
@@ -325,16 +391,28 @@ async def consume(
 
 
 class TastytradeAdapter:
+    """Own Tastytrade authentication, DXLink subscription, and teardown."""
+
     async def run(self, request, on_history, on_candle, on_status) -> None:
+        """Subscribe from the lookback start and consume until stopped or failed.
+
+        Equities and ETFs request regular-hours candles by default; extended
+        hours can be requested explicitly. Symbol validation checks syntax but
+        does not verify the instrument type with the provider. The
+        connection and subscribe operations are bounded by the configured
+        timeout, which is disabled while consuming. After entering the
+        subscription block, exit attempts a bounded unsubscribe, including on
+        cancellation or failure; the streamer and session contexts then close.
+        Sending a subscription does not establish that data will arrive.
+        """
         from tastytrade.dxfeed import Candle as SDKCandle
-        from tastytrade.instruments import Cryptocurrency
         from tastytrade.session import Session
         from tastytrade.streamer import DXLinkStreamer
 
         config = load_runtime_config()
         trace(
             f"Start: symbol={request.symbol} interval={request.interval} lookback_days={request.lookback_days} "
-            f"session={'all-hours' if request.is_crypto else 'regular-hours'} "
+            f"session={'extended-hours' if request.extended_trading_hours else 'regular-hours'} "
             f"connection_timeout={config.timeout_seconds:g}s."
         )
         on_status("Connecting to Tastytrade DXLink...")
@@ -345,35 +423,21 @@ class TastytradeAdapter:
                 provider_secret=config.client_secret, refresh_token=config.refresh_token
             )) as session:
                 trace("Session opened.")
-                if request.is_crypto:
-                    on_status(f"Resolving {request.symbol} spot-crypto streaming symbol...")
-                    instruments = await Cryptocurrency.get(session, [request.symbol])
-                    instrument = next(
-                        (item for item in instruments if item.symbol == request.symbol), None
-                    )
-                    if instrument is None or not instrument.active or not instrument.streamer_symbol:
-                        raise StreamError(
-                            f"No active streaming instrument for {request.symbol}. "
-                            "Check Tastytrade crypto availability and market-data access."
-                        )
-                    request = replace(request, streamer_symbol=instrument.streamer_symbol)
-                    trace(f"Crypto instrument resolved: {request.symbol} -> {safe_symbol(request.streamer_symbol)}.")
-                    on_status(f"{request.symbol}: requesting all-hours candles via resolved feed symbol.")
                 async with DXLinkStreamer(session) as streamer:
                     connection.reschedule(None)
                     trace("DXLink connection opened.")
                     try:
                         start_time = datetime.now(UTC) - timedelta(days=request.lookback_days)
                         trace(
-                            f"Subscribing: feed_symbol={safe_symbol(request.streamer_symbol or request.symbol)} "
+                            f"Subscribing: feed_symbol={safe_symbol(request.symbol)} "
                             f"expected_event_symbol={safe_symbol(request.event_symbol)} "
                             f"from_utc={start_time.isoformat(timespec='seconds')}."
                         )
                         async with asyncio.timeout(config.timeout_seconds):
                             await streamer.subscribe_candle(
-                                [request.streamer_symbol or request.symbol], request.interval,
+                                [request.symbol], request.interval,
                                 start_time,
-                                extended_trading_hours=request.is_crypto,
+                                extended_trading_hours=request.extended_trading_hours,
                             )
                         trace("Subscription request sent; this does not confirm data receipt.")
                         on_status("Collecting bounded history...")
@@ -383,8 +447,7 @@ class TastytradeAdapter:
                         connection.reschedule(asyncio.get_running_loop().time() + config.timeout_seconds)
                         async with asyncio.timeout(config.timeout_seconds):
                             await streamer.unsubscribe_candle(
-                                request.streamer_symbol or request.symbol,
-                                request.interval, request.is_crypto,
+                                request.symbol, request.interval, request.extended_trading_hours,
                             )
                         trace("Unsubscription request sent.")
 
@@ -400,7 +463,12 @@ def safe_failure(exc: Exception) -> str:
 
 
 class StreamController:
-    """Serializes lifecycle; all callbacks run on the GUI's asyncio loop."""
+    """Serialize start/stop and run chart callbacks on the GUI's asyncio loop.
+
+    The GUI explicitly starts, stops, or replaces a stream; there is no
+    automatic reconnect. Failures leave retained chart data potentially stale
+    and are reported via status and a warning without exposing SDK error text.
+    """
 
     def __init__(self, chart, adapter, on_status, on_warning):
         self.chart = chart
@@ -411,6 +479,7 @@ class StreamController:
         self.lock = asyncio.Lock()
 
     async def start(self, request: StreamRequest) -> None:
+        """Start one task unless another is still running or stopping."""
         async with self.lock:
             if self.task is not None and not self.task.done():
                 self.on_status("Stream already running or stopping.")
@@ -418,6 +487,7 @@ class StreamController:
             self.task = asyncio.create_task(self._run(request))
 
     async def stop(self) -> None:
+        """Cancel and await the active task so its subscription can clean up."""
         async with self.lock:
             task = self.task
             if task is not None and not task.done():
@@ -430,6 +500,7 @@ class StreamController:
             self.on_status("Stopped. Retained chart is not live.")
 
     async def _run(self, request: StreamRequest) -> None:
+        """Bridge the adapter to the chart and surface non-cancellation failures."""
         consumer = ChartConsumer(self.chart, request)
 
         def candle(row):

@@ -1,6 +1,6 @@
 # Tastytrade DXFeed candle GUI
 
-A read-only equity/ETF and spot-crypto test app. It exercises the installed DearCyFi streaming
+A read-only equity/ETF test app. It exercises the installed DearCyFi streaming
 API without changing the general demo submodule. There are no account queries,
 orders, automatic connections at startup, or automatic reconnects.
 
@@ -17,7 +17,7 @@ branch. The SDK dependencies are in
 Do not install the general demo's requirements as-is.
 
 The PowerShell console prints UTC-stamped DXFeed diagnostics by default:
-connection and symbol resolution, subscription parameters, bootstrap wait
+connection, subscription parameters, bootstrap wait
 counts, snapshot/transaction flags, and the first five and every hundredth
 event's symbol, timestamp, and flags. A sent subscription is not proof of data
 receipt, and the counts reflect SDK-decoded events, not raw network messages.
@@ -35,10 +35,12 @@ Offline initialization and tests:
 ## Controls and safety
 
 - Symbol: one uppercase equity/ETF symbol, default `SPY`; supported intervals
-  are `1m` and `5m`. The BTC, ETH, and SOL buttons select `BTC/USD`, `ETH/USD`,
-  and `SOL/USD` respectively; click Start or Reload after selecting.
-- Lookback: 1-30 calendar days, default 7. Equities use regular trading hours;
-  crypto uses all-hours subscriptions for weekend experiments.
+  are `1m` and `5m`. Crypto pairs are not supported. Symbol validation checks
+  syntax, not the provider's instrument type.
+- Lookback: 1-30 calendar days, default 7.
+- Include extended hours: off by default. When checked, request candles including
+  extended trading hours; availability depends on the provider and instrument.
+  Changing it stops the current stream; choose Start or Reload to apply it.
 - Start: connect and collect bounded history, then consume the same subscription.
 - Stop: cancel/await the consumer and release resources; retained data is not live.
 - Selection changes stop the old subscription; choose Reload to load new data.
@@ -49,7 +51,10 @@ Offline initialization and tests:
   an explicit reload button. Dismissing it does not restart streaming.
 
 The chart uses DearCyFi's native context menu for collapse/restore controls.
-Streaming does not automatically fit or scroll the chart.
+Box-select zoom is enabled by default; right-drag on the plot to select a region.
+Initial loading shows the latest 5 calendar days, or the full available history when
+shorter. Streaming does not automatically fit or scroll the chart.
+Candles use a 25% interval width (50% total body width) to remain visible when zoomed out.
 
 ## Adapter boundaries
 
@@ -74,19 +79,13 @@ the latest accepted arrival. At least two candles and an inferred median
 cadence equal to the requested interval are required. Sparse history can be
 rejected rather than corrupting the chart cadence.
 
-For crypto, the adapter looks up the active `Cryptocurrency` instrument and uses
-its returned streaming symbol for subscription, validation, and unsubscription.
-It does not assume the display symbol is the feed symbol. Missing/inactive
-instruments or missing streaming symbols produce an explicit error. All-hours
-subscription removes the equity regular-hours restriction; it is not proof
-that Tastytrade provides continuous candle history for every crypto asset.
-
 Source `time` is Unix milliseconds; plotting uses UTC Unix seconds.
 The adapter validates requested symbol/interval/session identity, aligned timestamps,
 finite positive OHLC prices with consistent bounds, and finite,
 nonnegative volume. Missing volume is rejected, not fabricated.
 DXFeed's canonical one-minute period `=m` is accepted alongside `=1m`; the
 instrument, interval, and session must otherwise match exactly.
+Regular-hours subscriptions use `tho=true`; extended-hours subscriptions omit it.
 No missing bars are filled. Current candles replace values (volume is not added);
 newer candles append, including whole-interval gaps.
 
@@ -140,7 +139,7 @@ adapter-to-DearCyFi test loaded 1,950 historical candles immediately after
 `SNAPSHOT_END` and unsubscribed cleanly. No live revisions or appends arrived
 during the 25-second check, so they remain unverified.
 
-An earlier authorized BTC/USD test resolved `BTC/USD:CXTALP` and received candles with
+Before crypto support was removed, an authorized BTC/USD test resolved `BTC/USD:CXTALP` and received candles with
 the canonical `=m` period, but history could not load because the SDK returned
 `volume=None`. Subsequent bounded wire-level checks confirmed that the
 requested and acknowledged field order included volume. The received raw
@@ -154,8 +153,8 @@ completeness, or candle finality.
 
 With explicit authorization and access, during an active market:
 
-1. Start SPY / 1m during equity market hours, or BTC/USD, ETH/USD, or SOL/USD
-   on weekends; confirm bounded, partial history and UTC timestamps.
+1. Start SPY / 1m during equity market hours; confirm bounded, partial history
+   and UTC timestamps.
 2. Observe current-candle OHLCV changes without duplicate candles.
 3. Wait for a new minute; verify append and original timestamps while collapsed.
 4. Stop/restart and change selection; confirm old events do not change new data.
@@ -165,5 +164,3 @@ With explicit authorization and access, during an active market:
 
 Record versions, market conditions, bootstrap boundary and observed results.
 Record unavailable access/data as blocked, never as a successful live test.
-ETH/SOL candles were received in the bounded check, but full history loading,
-live chart updates, and weekend behavior remain unverified.

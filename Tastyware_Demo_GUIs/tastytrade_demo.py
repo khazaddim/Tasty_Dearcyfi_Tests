@@ -2,12 +2,13 @@
 
 import argparse
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import dearcygui as dcg
 from dearcyfi import DearCyFi
 from dearcygui.utils.asyncio_helpers import AsyncPoolExecutor, run_viewport_loop
 
-from .candle_stream import CRYPTO_SYMBOLS, StreamController, StreamError, StreamRequest, TastytradeAdapter
+from .candle_stream import StreamController, StreamError, StreamRequest, TastytradeAdapter
 
 
 class TastytradeDemo:
@@ -19,16 +20,14 @@ class TastytradeDemo:
         with dcg.Window(self.C, label="Tastytrade DXFeed streaming test", primary=True):
             with dcg.HorizontalLayout(self.C):
                 with dcg.ChildWindow(self.C, width=310, height="filly"):
-                    dcg.Text(self.C, value="Read-only equity/ETF and spot-crypto candle test", wrap=290)
+                    dcg.Text(self.C, value="Read-only equity/ETF candle test", wrap=290)
                     self.symbol = dcg.InputText(self.C, label="Symbol", value="SPY",
                                                 callback=self.selection_changed)
-                    with dcg.HorizontalLayout(self.C):
-                        for symbol in CRYPTO_SYMBOLS:
-                            dcg.Button(self.C, label=symbol.split("/")[0],
-                                       callback=self.select_crypto, user_data=symbol)
                     self.interval = dcg.RadioButton(self.C, label="Interval",
                                                     items=["1m", "5m"], value="1m",
                                                     callback=self.selection_changed)
+                    self.extended_hours = dcg.Checkbox(self.C, label="Include extended hours",
+                                                       value=False, callback=self.selection_changed)
                     self.lookback = dcg.Slider(self.C, label="Lookback days", value=7,
                                                min_value=1, max_value=30, print_format="%.0f",
                                                callback=self.selection_changed)
@@ -38,7 +37,12 @@ class TastytradeDemo:
                     self.status = dcg.Text(self.C, value="Stopped. Start explicitly to connect.", wrap=290)
                     dcg.Text(self.C, value="History is PARTIAL. No automatic reconnect. "
                              "Older candles stop the stream and require reload.", wrap=290)
-                self.chart = DearCyFi(self.C, label="Candles", width="fillx", height="filly")
+                self.chart = DearCyFi(self.C, label="Candles", width="fillx", height="filly",
+                                       has_box_select=True)
+        now = datetime.now(UTC)
+        self.chart.X1.no_initial_fit = True
+        self.chart.X1.min = (now - timedelta(days=5)).timestamp()
+        self.chart.X1.max = now.timestamp()
         with dcg.Window(self.C, label="Stream stopped - chart may be stale",
                         modal=True, show=False, width=620, height=280) as self.warning:
             self.warning_text = dcg.Text(self.C, value="", wrap=590)
@@ -60,7 +64,8 @@ class TastytradeDemo:
 
     def request(self):
         return StreamRequest(symbol=self.symbol.value.strip().upper(),
-                             interval=self.interval.value, lookback_days=int(self.lookback.value))
+                             interval=self.interval.value, lookback_days=int(self.lookback.value),
+                             extended_trading_hours=self.extended_hours.value)
 
     async def start(self, *args):
         try:
@@ -77,10 +82,6 @@ class TastytradeDemo:
     async def selection_changed(self, *args):
         await self.stop()
         self.set_status("Selection changed. Chart is not live; reload to apply new selection.")
-
-    async def select_crypto(self, sender):
-        self.symbol.value = sender.user_data
-        await self.selection_changed()
 
     async def reload(self, *args):
         await self.stop()
